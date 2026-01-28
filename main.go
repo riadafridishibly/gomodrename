@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"go/format"
 	"go/parser"
@@ -15,17 +16,24 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintf(os.Stderr, "usage: gomodrename <new-module-path>\n")
+	dryRun := flag.Bool("dry-run", false, "print what would change without modifying files")
+	flag.BoolVar(dryRun, "n", false, "shorthand for --dry-run")
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "usage: gomodrename [flags] <new-module-path>\n\nFlags:\n")
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+	if flag.NArg() != 1 {
+		flag.Usage()
 		os.Exit(1)
 	}
-	if err := run(os.Args[1]); err != nil {
+	if err := run(flag.Arg(0), *dryRun); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(newModPath string) error {
+func run(newModPath string, dryRun bool) error {
 	goModData, err := os.ReadFile("go.mod")
 	if err != nil {
 		return fmt.Errorf("reading go.mod: %w", err)
@@ -62,7 +70,7 @@ func run(newModPath string) error {
 	// Rewrite imports in each .go file.
 	var changed []string
 	for _, path := range goFiles {
-		ok, err := processFile(path, oldModPath, newModPath)
+		ok, err := processFile(path, oldModPath, newModPath, dryRun)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: skipping %s: %v\n", path, err)
 			continue
@@ -73,15 +81,19 @@ func run(newModPath string) error {
 	}
 
 	// Update go.mod.
-	if err := updateGoMod(modFile, newModPath); err != nil {
-		return err
+	if !dryRun {
+		if err := updateGoMod(modFile, newModPath); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("updated go.mod: %s -> %s\n", oldModPath, newModPath)
 
 	if len(changed) > 0 {
 		fmt.Printf("rewrote imports in %d file(s)\n", len(changed))
-		if err := runGoimports(changed); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: goimports: %v\n", err)
+		if !dryRun {
+			if err := runGoimports(changed); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: goimports: %v\n", err)
+			}
 		}
 	}
 	return nil
@@ -98,8 +110,8 @@ func rewriteImportPath(importPath, oldModPath, newModPath string) string {
 	return ""
 }
 
-// processFile rewrites imports in a single .go file. Returns true if the file was modified.
-func processFile(filePath, oldModPath, newModPath string) (bool, error) {
+// processFile rewrites imports in a single .go file. Returns true if the file was (or would be) modified.
+func processFile(filePath, oldModPath, newModPath string, dryRun bool) (bool, error) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, filePath, nil, parser.ParseComments)
 	if err != nil {
@@ -114,6 +126,9 @@ func processFile(filePath, oldModPath, newModPath string) (bool, error) {
 		}
 		newPath := rewriteImportPath(importPath, oldModPath, newModPath)
 		if newPath != "" {
+			if dryRun {
+				fmt.Printf("  %s: %s -> %s\n", filePath, importPath, newPath)
+			}
 			imp.Path.Value = strconv.Quote(newPath)
 			modified = true
 		}
@@ -121,6 +136,10 @@ func processFile(filePath, oldModPath, newModPath string) (bool, error) {
 
 	if !modified {
 		return false, nil
+	}
+
+	if dryRun {
+		return true, nil
 	}
 
 	out, err := os.Create(filePath)
